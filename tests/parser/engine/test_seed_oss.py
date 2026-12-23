@@ -157,6 +157,32 @@ def test_basic_streaming(tool_parser, mock_request):
     assert json.loads(collect_tool_arguments(results)) == {"city": "Tokyo"}
 
 
+@pytest.mark.parametrize("value", ["print(1)\n", "\nindented\n\n", "\n"])
+@pytest.mark.parametrize("streaming", [False, True])
+def test_string_arguments_keep_edge_newlines(
+    tool_parser, mock_request, value, streaming
+):
+    """Seed-OSS writes parameter values inline, so edge newlines belong to
+    the argument and must survive non-streaming and streaming parses."""
+    text = (
+        f"{TOOL_CALL_START}\n<function=write_file>\n"
+        "<parameter=path>a.py</parameter>\n"
+        f"<parameter=content>{value}</parameter>\n"
+        f"</function>\n{TOOL_CALL_END}"
+    )
+    expected = {"path": "a.py", "content": value}
+
+    if streaming:
+        chunks = [text[i : i + 7] for i in range(0, len(text), 7)]
+        results = simulate_tool_streaming(tool_parser, mock_request, chunks)
+        arguments = collect_tool_arguments(results)
+    else:
+        result = tool_parser.extract_tool_calls(text, mock_request)
+        arguments = result.tool_calls[0].function.arguments
+
+    assert json.loads(arguments) == expected
+
+
 def test_reasoning_then_tool_call(parser):
     text = (
         f"{THINK_START}I need to read the file.{THINK_END}"
