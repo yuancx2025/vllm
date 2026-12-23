@@ -528,6 +528,7 @@ def _make_gpu_kv_cache_manager(
         scheduler_block_size=scheduler_block_size,
         hash_block_size=hash_block_size,
         enable_caching=True,
+        enable_kv_cache_events=vllm_config.kv_events_config is not None,
         dcp_world_size=vllm_config.parallel_config.decode_context_parallel_size,
         num_hash_lookahead_tokens=vllm_config.num_hash_lookahead_tokens,
     )

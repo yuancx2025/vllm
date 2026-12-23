@@ -546,14 +546,26 @@ def test_block_removed_relabeled_medium_cpu() -> None:
 # ---------------------------------------------------------------------------
 # lazy store emits BlockStored
 # ---------------------------------------------------------------------------
-def test_lazy_store_emits_block_stored() -> None:
-    """Lazy-mode store completion also emits BlockStored with MEDIUM_CPU."""
-    fix = make_events_scheduler(num_cpu_blocks=8, num_gpu_blocks=8, lazy=True)
+@pytest.mark.parametrize("num_lookahead", [0, 1])
+def test_lazy_store_repeats_gpu_payload(num_lookahead: int) -> None:
+    """A lazy store describes its blocks as the GPU did, although the request
+    that computed them is gone."""
+    fix = make_events_scheduler(
+        num_cpu_blocks=8, num_gpu_blocks=8, lazy=True, num_lookahead=num_lookahead
+    )
     sched = fix.scheduler
     gpu_pool = fix.gpu_block_pool
 
     # Allocate, hash, free -> hashed blocks in free queue.
-    req = make_request(num_blocks=2)
+    req = Request(
+        request_id="req-lazy",
+        prompt_token_ids=list(range(2 * BLOCK_SIZE + 1)),
+        sampling_params=SamplingParams(max_tokens=1),
+        pooling_params=None,
+        lora_request=LoRARequest(lora_name="a", lora_int_id=7, lora_path="/a"),
+        cache_salt="salt",
+        block_hasher=get_request_block_hasher(BLOCK_SIZE, sha256, num_lookahead),
+    )
     gpu_blocks = []
     for blk in gpu_pool.get_new_blocks(2):
         gpu_blocks.append(blk)
@@ -579,13 +591,22 @@ def test_lazy_store_emits_block_stored() -> None:
     events = list(sched.take_events())
     stored = [e for e in events if isinstance(e, BlockStored)]
     assert len(stored) == 2, f"expected 2 BlockStored, got {len(stored)}"
-    for ev in stored:
+    (gpu,) = gpu_pool.take_events()
+    assert isinstance(gpu, BlockStored) and gpu.extra_keys
+    stored.sort(key=lambda ev: gpu.block_hashes.index(ev.block_hashes[0]))
+    assert [ev.block_hashes[0] for ev in stored] == gpu.block_hashes
+    assert [ev.parent_block_hash for ev in stored] == [None, gpu.block_hashes[0]]
+    assert stored[0].token_ids + stored[1].token_ids == gpu.token_ids
+    for i, ev in enumerate(stored):
         assert ev.medium == MEDIUM_CPU
         assert ev.group_idx == 0
         assert ev.kv_cache_spec_kind == "full_attention"
         assert ev.locality == "LOCAL"
-        assert ev.token_ids == []
-        assert ev.parent_block_hash is None
+        assert ev.block_size == len(ev.token_ids) == BLOCK_SIZE
+        assert (ev.lora_id, ev.lora_name) == (7, "a")
+        assert ev.extra_keys == [gpu.extra_keys[i]]
+        lookahead = gpu.lookahead_token_ids
+        assert ev.lookahead_token_ids == (lookahead and [lookahead[i]])
 
 
 # ---------------------------------------------------------------------------

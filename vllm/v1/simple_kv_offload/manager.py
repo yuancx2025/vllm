@@ -12,7 +12,9 @@ from typing import TYPE_CHECKING, Any
 from vllm.config import VllmConfig
 from vllm.distributed.kv_events import (
     MEDIUM_CPU,
+    MEDIUM_GPU,
     MEDIUM_STORAGE,
+    AllBlocksCleared,
     BlockRemoved,
     BlockStored,
     KVCacheEvent,
@@ -257,6 +259,12 @@ class SimpleCPUOffloadScheduler:
             )
         else:
             self._target_free = 0
+        # Lazy mode only: for each block the GPU holds, by hash and group, the GPU's
+        # `BlockStored` event and the block's position in it. A lazy store's request
+        # is gone, so its own event repeats this one.
+        self._gpu_stores: dict[
+            tuple[ExternalBlockHash, int | None], tuple[BlockStored, int]
+        ] = {}
         self._store_event_to_blocks: dict[int, TransferMeta] = {}
         self._abandoned_store_event_to_blocks: dict[int, TransferMeta] = {}
         # Eager mode only
@@ -1046,6 +1054,9 @@ class SimpleCPUOffloadScheduler:
         per-event worker counts. We accumulate across steps and process
         a store event only when all workers have reported completion.
         """
+        if self._lazy_mode and self.enable_kv_cache_events:
+            self._record_gpu_stores()
+
         # --- Load completions ---
         for req_id in list(connector_output.finished_recving or []):
             completed_blocks = self._cleanup_load_request(req_id)
@@ -1466,7 +1477,44 @@ class SimpleCPUOffloadScheduler:
             if isinstance(event, BlockRemoved):
                 event.medium = self.kv_event_medium
                 event.locality = "LOCAL"
+            elif isinstance(event, BlockStored) and self._lazy_mode:
+                self._fill_lazy_store(event)
         return events
+
+    def _record_gpu_stores(self) -> None:
+        """Follow the GPU's events, which the scheduler drains later this step."""
+        assert self._kv_cache_manager is not None
+        for event in self._kv_cache_manager.block_pool.kv_event_queue:
+            if isinstance(event, AllBlocksCleared):
+                self._gpu_stores.clear()
+            elif isinstance(event, BlockRemoved) and event.medium == MEDIUM_GPU:
+                for block_hash in event.block_hashes:
+                    self._gpu_stores.pop((block_hash, event.group_idx), None)
+            elif (
+                isinstance(event, BlockStored)
+                and event.medium == MEDIUM_GPU
+                # Windowed groups skip blocks, which leaves hash positions unknown.
+                and len(event.token_ids) == len(event.block_hashes) * event.block_size
+            ):
+                for i, block_hash in enumerate(event.block_hashes):
+                    self._gpu_stores[block_hash, event.group_idx] = event, i
+
+    def _fill_lazy_store(self, event: BlockStored) -> None:
+        """Fill in what the GPU announced for the block that `event` copies."""
+        recorded = self._gpu_stores.get((event.block_hashes[0], event.group_idx))
+        if recorded is None:
+            return
+        gpu, i = recorded
+        size = gpu.block_size
+        parent = gpu.block_hashes[i - 1] if i else gpu.parent_block_hash
+        event.parent_block_hash = parent
+        event.token_ids = gpu.token_ids[i * size : (i + 1) * size]
+        event.block_size = size
+        event.lora_id = gpu.lora_id
+        event.lora_name = gpu.lora_name
+        event.extra_keys = gpu.extra_keys and gpu.extra_keys[i : i + 1]
+        lookahead = gpu.lookahead_token_ids
+        event.lookahead_token_ids = lookahead and lookahead[i : i + 1]
 
     def reset(self) -> bool:
         """Abandon pending transfers and reset the CPU cache when safe.
