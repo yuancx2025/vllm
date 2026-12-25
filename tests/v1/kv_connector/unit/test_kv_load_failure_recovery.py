@@ -908,6 +908,66 @@ def test_sync_load_failure_of_a_request_preempted_before_its_output(policy: str)
 
 
 @pytest.mark.parametrize("policy", ["recompute", "fail"])
+@pytest.mark.parametrize("report_blocks", [False, True])
+@pytest.mark.parametrize(
+    ("released", "preempt"), [("sharer", False), ("sharer", True), ("loader", False)]
+)
+def test_sync_load_failure_evicts_blocks_of_released_requests(
+    policy: str, report_blocks: bool, released: str, preempt: bool
+):
+    """A request aborted or preempted between a failed load and its report must
+    not leave the blocks it computed over that load in the prefix cache."""
+    scheduler = create_scheduler(create_vllm_config(kv_load_failure_policy=policy))
+    block_size = scheduler.block_size
+    prefix_len = 2 * block_size
+    requests = {
+        "loader": create_request(
+            num_tokens=3 * block_size, common_prefix_len=prefix_len
+        ),
+        "sharer": create_request(
+            num_tokens=5 * block_size, common_prefix_len=prefix_len
+        ),
+    }
+    loader = requests["loader"]
+    for request in requests.values():
+        scheduler.add_request(request)
+    scheduler.connector = create_mock_connector()
+    scheduler.connector.get_num_new_matched_tokens.side_effect = (
+        _make_get_num_new_matched_tokens(
+            {loader.request_id: prefix_len}, async_load=False
+        )
+    )
+    scheduler.connector.request_finished.return_value = (False, None)
+    scheduler.connector.take_events.return_value = ()
+
+    scheduler_output = scheduler.schedule()
+    request = requests[released]
+    (block_ids,) = scheduler.kv_cache_manager.get_block_ids(request.request_id)
+    if preempt:
+        scheduler.running.remove(request)
+        scheduler._preempt_request(request, time.monotonic())
+    else:
+        scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
+    assert _cached(scheduler, (block_ids[2:],))
+
+    # Only the second loaded block is invalid when blocks are reported.
+    scheduler.update_from_output(
+        scheduler_output,
+        create_model_runner_output(
+            list(requests.values()),
+            **(
+                {"invalid_block_ids": {block_ids[1]}}
+                if report_blocks
+                else {"failed_sync_recving": {loader.request_id}}
+            ),
+        ),
+    )
+
+    assert not _cached(scheduler, (block_ids[1:],))
+    assert _cached(scheduler, (block_ids[:1],)) == report_blocks
+
+
+@pytest.mark.parametrize("policy", ["recompute", "fail"])
 def test_sync_load_failure_reported_through_both_channels(policy: str):
     """A connector may report a failed load as a request and as blocks in the
     same step; the request is restarted or failed once."""
