@@ -328,7 +328,8 @@ class PrefillStats:
         num_prompt_tokens: Total number of tokens to be prefilled.
         num_computed_tokens: Tokens to be prefilled locally (actual compute work).
         num_cached_tokens: Tokens to be prefilled without actual compute work.
-        num_local_cached_tokens: Tokens to be prefilled from local prefix cache.
+        num_local_cached_tokens: Tokens to be prefilled from local prefix cache,
+            or kept from earlier turns of a streaming-input session.
         num_external_cached_tokens: Tokens to be prefilled from external KV transfer.
         num_cache_creation_tokens: Tokens computed and written to the prefix cache.
     """

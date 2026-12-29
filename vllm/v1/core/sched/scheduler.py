@@ -89,6 +89,7 @@ from vllm.v1.metrics.stats import (
     KV_FETCH_IN_PROGRESS,
     KV_FETCH_STAGES,
     KV_FETCH_WAITING_TO_START,
+    PrefillStats,
     PrefixCacheStats,
     RequestSpecDecodeMetrics,
     SchedulerStats,
@@ -1442,7 +1443,10 @@ class Scheduler(SchedulerInterface):
                         continue
 
                     # Track first scheduled prefill, not post-preemption repeat prefills
-                    if request.prefill_stats and request.num_preemptions <= 0:
+                    if (
+                        request.prefill_stats
+                        and request.status != RequestStatus.PREEMPTED
+                    ):
                         assert num_computed_tokens <= request.num_prompt_tokens
                         request.prefill_stats.set(
                             num_prompt_tokens=request.num_prompt_tokens,
@@ -2238,6 +2242,14 @@ class Scheduler(SchedulerInterface):
         session.sampling_params = update.sampling_params
         session.prefix_cache_hit_limit = session.get_prefix_cache_hit_limit()
         session.max_tokens = update.max_tokens
+        session.prefill_stats = PrefillStats()
+        if session.num_computed_tokens > 0:
+            # No prefix cache lookup will run: count the kept KV as cached.
+            session.prefill_stats.set(
+                num_prompt_tokens=session.num_prompt_tokens,
+                num_local_cached_tokens=session.num_computed_tokens,
+                num_external_cached_tokens=0,
+            )
         if session.status == RequestStatus.WAITING_FOR_STREAMING_REQ:
             self.num_waiting_for_streaming_input -= 1
         session.status = RequestStatus.WAITING

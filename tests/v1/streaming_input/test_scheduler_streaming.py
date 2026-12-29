@@ -33,6 +33,7 @@ from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
 )
+from vllm.v1.metrics.stats import PrefillStats
 from vllm.v1.outputs import DraftTokenIds, LogprobsLists, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus, StreamingUpdate
 from vllm.v1.structured_output import StructuredOutputManager
@@ -787,6 +788,87 @@ def test_session_resumes_after_stop_while_preempted(chunk_queued_before_stop):
     assert list(session.all_token_ids) == expected
     assert list(session.prompt_token_ids) == expected
     assert output.num_scheduled_tokens["session"] == len(expected)
+
+
+def _cacheable_request(
+    request_id: str, prompt_token_ids: list[int], resumable: bool = True
+) -> Request:
+    return Request(
+        request_id=request_id,
+        prompt_token_ids=prompt_token_ids,
+        sampling_params=SamplingParams(stop_token_ids=[STOP_TOKEN], max_tokens=16),
+        pooling_params=None,
+        resumable=resumable,
+        block_hasher=get_request_block_hasher(16, sha256),
+    )
+
+
+def _run_step(
+    scheduler: Scheduler, request_id: str, token_id: int
+) -> tuple[int, PrefillStats | None]:
+    """Returns the tokens scheduled for the request and the stats it reported."""
+    scheduled = scheduler.schedule()
+    outputs = scheduler.update_from_output(
+        scheduled, _model_output(request_id, [token_id])
+    )
+    (output,) = outputs[0].outputs
+    return scheduled.num_scheduled_tokens[request_id], output.prefill_stats
+
+
+@pytest.mark.parametrize("async_scheduling", [False, True])
+@pytest.mark.parametrize("chunk_queued_before_stop", [False, True])
+def test_every_turn_reports_prefill_stats(async_scheduling, chunk_queued_before_stop):
+    """Each turn reports its whole prompt, with the KV kept from earlier turns
+    counted as cached."""
+    init_none_hash(sha256)
+    scheduler = create_async_scheduler(
+        enable_prefix_caching=True, async_scheduling=async_scheduling
+    )
+    scheduler.add_request(_cacheable_request("warmup", list(range(40)), False))
+    _run_step(scheduler, "warmup", STOP_TOKEN)
+
+    # The first turn hits the two full blocks cached by the warmup. Later turns
+    # keep everything but the token sampled last.
+    scheduler.add_request(_cacheable_request("session", list(range(40))))
+    for prompt, cached, created in [(40, 32, 0), (80, 40, 40), (120, 80, 32)]:
+        chunk = _cacheable_request("session", list(range(prompt, prompt + 40)))
+        if chunk_queued_before_stop:
+            scheduler.add_request(chunk)
+        num_scheduled, stats = _run_step(scheduler, "session", STOP_TOKEN)
+        if not chunk_queued_before_stop:
+            scheduler.add_request(chunk)
+
+        assert num_scheduled == prompt - cached
+        assert stats == PrefillStats(
+            num_prompt_tokens=prompt,
+            num_computed_tokens=prompt - cached,
+            num_cached_tokens=cached,
+            num_local_cached_tokens=cached,
+            num_cache_creation_tokens=created,
+        )
+
+
+def test_turn_after_preemption_reports_prefix_cache_hits():
+    """A session that stopped while preempted holds no KV, so its next turn
+    reports what the prefix cache lookup finds."""
+    init_none_hash(sha256)
+    scheduler = create_async_scheduler(
+        enable_prefix_caching=True, async_scheduling=True
+    )
+    session = _cacheable_request("session", list(range(40)))
+    scheduler.add_request(session)
+    _run_step(scheduler, "session", 40)
+    in_flight = scheduler.schedule()
+    scheduler.running.remove(session)
+    scheduler._preempt_request(session, timestamp=0.0)
+    scheduler.update_from_output(in_flight, _model_output("session", [STOP_TOKEN]))
+
+    scheduler.add_request(_cacheable_request("session", list(range(41, 81))))
+    num_scheduled, stats = _run_step(scheduler, "session", STOP_TOKEN)
+
+    assert num_scheduled == 49
+    assert stats is not None
+    assert (stats.num_prompt_tokens, stats.num_cached_tokens) == (81, 32)
 
 
 def test_non_resumable_request_stays_dequeued_after_stop_while_preempted():
