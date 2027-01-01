@@ -297,6 +297,11 @@ class AuxOutputSchedulerConnector(ABC):
     def request_finished(self, request: Request) -> None:
         """Queue a request's terminal event."""
 
+    def ends_run(self, request_ids: set[str]) -> bool:
+        """Whether the next metadata ends the run of any of these requests,
+        which then cannot also start a new one."""
+        return not self._finished_requests.keys().isdisjoint(request_ids)
+
     @abstractmethod
     def objects_dropped(self, keys: list[str] | None) -> None:
         """Note the objects the writer dropped."""

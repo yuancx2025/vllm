@@ -1185,7 +1185,16 @@ class Scheduler(SchedulerInterface):
 
         # Next, schedule the WAITING requests.
         stopped_on_kv = bool(preempted_reqs)
-        if not preempted_reqs and self._pause_state != PauseState.PAUSED_ALL:
+        if (
+            not preempted_reqs
+            and self._pause_state != PauseState.PAUSED_ALL
+            # Requests preempted since the last step wait for the worker to end
+            # their runs.
+            and (
+                self.aux_output_connector is None
+                or not self.aux_output_connector.ends_run(self.reset_preempted_req_ids)
+            )
+        ):
             if self.cache_aware_window and not defer_prefills:
                 self._reorder_waiting_by_cached_prefix()
 

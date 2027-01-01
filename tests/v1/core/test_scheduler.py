@@ -613,6 +613,67 @@ def test_routed_experts_hashes_follow_scheduled_tokens():
     assert sent == request.block_hashes[:11]
 
 
+@pytest.mark.parametrize("cause", ["reset_fails", "connector_refuses", "load_fails"])
+def test_request_preempted_between_steps_runs_after_its_terminal_event(cause):
+    """The worker cannot end a request's run and start its next one in one step,
+    so a request preempted outside schedule() waits until its terminal event is
+    sent, without newer requests overtaking it."""
+    scheduler = create_scheduler(
+        enable_prefix_caching=True,
+        use_kv_connector=mock_kv(matched_tokens=0, is_async=False),
+    )
+    scheduler.aux_output_connector = _aux_output_connector(scheduler)
+    scheduler.recompute_kv_load_failures = True
+    connector = scheduler.connector
+    assert connector is not None
+    request, loading, newer = create_requests(num_requests=3, num_tokens=80)
+    request_id = request.request_id
+    # Shared by all requests: lets them load KV without its routed experts.
+    assert request.sampling_params is not None
+    request.sampling_params.routed_experts_prompt_start = 80
+    connector.get_num_new_matched_tokens = Mock(  # type: ignore[method-assign]
+        side_effect=lambda r, _: (
+            64 if r is loading or cause == "load_fails" else 0,
+            r is loading,
+        )
+    )
+    scheduler.add_request(request)
+    if cause == "reset_fails":
+        # Holds the blocks it loads into, which the reset cannot free.
+        scheduler.add_request(loading)
+    failed = {request_id} if cause == "load_fails" else None
+    scheduler.update_from_output(
+        scheduler.schedule(),
+        ModelRunnerOutput(
+            req_ids=[request_id],
+            sampled_token_ids=[[0]],
+            kv_connector_output=KVConnectorOutput(failed_sync_recving=failed),
+            aux_output_connector_output={
+                request_id: AuxRequestOutput(80, np.empty((0, 1, 1), dtype=np.uint8))
+            },
+        ),
+    )
+    if cause == "reset_fails":
+        with pytest.raises(RuntimeError, match="Failed to reset KV cache"):
+            scheduler.reset_prefix_cache(reset_running_requests=True)
+    elif cause == "connector_refuses":
+        connector.reset_cache = Mock(return_value=False)  # type: ignore[method-assign]
+        assert not scheduler.reset_prefix_cache(
+            reset_running_requests=True, reset_connector=True
+        )
+    assert request.status == RequestStatus.PREEMPTED
+    scheduler.add_request(newer)
+
+    ending, resumed = scheduler.schedule(), scheduler.schedule()
+
+    assert not ending.num_scheduled_tokens
+    assert ending.aux_output_connector_metadata is not None
+    assert ending.aux_output_connector_metadata.finished_requests == (request_id,)
+    assert list(resumed.num_scheduled_tokens) == [request_id, newer.request_id]
+    assert resumed.aux_output_connector_metadata is not None
+    assert resumed.aux_output_connector_metadata.finished_requests == ()
+
+
 @pytest.mark.parametrize(
     "external_tokens,max_cache_hit,sliding_window,expected_hit",
     [
